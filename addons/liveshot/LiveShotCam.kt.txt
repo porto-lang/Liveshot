@@ -1,0 +1,474 @@
+package com.felipe.liveshot
+
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.*
+import android.os.Build
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import org.godotengine.godot.Godot
+import org.godotengine.godot.plugin.GodotPlugin
+import org.godotengine.godot.plugin.SignalInfo
+import org.godotengine.godot.plugin.UsedByGodot
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+
+private const val JANELA = 1500L
+private const val TAXA = 44100
+
+private class Quadro(val jpg: ByteArray, val t: Long)
+private class Som(val pcm: ByteArray, val t: Long)
+private class Amostra(val dados: ByteArray, val pts: Long, val flags: Int)
+private class Faixa(val formato: MediaFormat, val amostras: List<Amostra>)
+
+class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
+    private val camExec = Executors.newSingleThreadExecutor()
+    private val ioExec = Executors.newSingleThreadExecutor()
+    private var provider: ProcessCameraProvider? = null
+    private var fotografia: ImageCapture? = null
+    @Volatile private var frontal = false
+
+    // usados somente na camExec
+    private val anel = ArrayDeque<Quadro>()
+    private var captura: MutableList<Quadro>? = null
+    private var clique = 0L
+    private var foto: ByteArray? = null
+    private var giroFoto = 0
+    private var fotoFrontal = false
+    private var fotoRespondeu = false
+    private var janelaFechada = false
+    private var pasta = ""
+    private var ultimo = 0L
+
+    private val sons = ArrayDeque<Som>()
+    @Volatile private var gravando = false
+    private var threadSom: Thread? = null
+    private var querSom = false
+
+    override fun getPluginName() = "LiveShotCam"
+
+    override fun getPluginSignals() = mutableSetOf(
+        SignalInfo("quadro", ByteArray::class.java, Int::class.javaObjectType, Int::class.javaObjectType),
+        SignalInfo("salvo", String::class.java),
+        SignalInfo("erro", String::class.java)
+    )
+
+    @UsedByGodot
+    fun abrir(usarFrontal: Boolean) {
+        val act = activity ?: return
+        act.runOnUiThread {
+            val futuro = ProcessCameraProvider.getInstance(act)
+            futuro.addListener({
+                try {
+                    val p = futuro.get()
+                    provider = p
+                    frontal = usarFrontal
+                    ligar(p)
+                    iniciarSom()
+                } catch (e: Exception) {
+                    falhar("Câmera: ${e.message}")
+                }
+            }, ContextCompat.getMainExecutor(act))
+        }
+    }
+
+    private fun seletor(largura: Int, altura: Int) = ResolutionSelector.Builder()
+        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+        .setResolutionStrategy(ResolutionStrategy(Size(largura, altura),
+            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+        .build()
+
+    private fun ligar(p: ProcessCameraProvider) {
+        val dono = activity as? LifecycleOwner ?: return falhar("Activity sem lifecycle")
+        val analise = ImageAnalysis.Builder()
+            .setResolutionSelector(seletor(640, 480))
+            .setTargetRotation(Surface.ROTATION_0)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .setOutputImageRotationEnabled(true)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+        analise.setAnalyzer(camExec) { img -> analisar(img) }
+        val captor = ImageCapture.Builder()
+            .setResolutionSelector(seletor(3264, 2448))
+            .setTargetRotation(Surface.ROTATION_0)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        p.unbindAll()
+        camExec.execute { anel.clear() }
+        val qual = if (frontal) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+        p.bindToLifecycle(dono, qual, analise, captor)
+        fotografia = captor
+    }
+
+    private fun analisar(img: ImageProxy) {
+        try {
+            val agora = SystemClock.elapsedRealtime()
+            if (agora - ultimo < 62) return   // ~15 quadros por segundo
+            ultimo = agora
+            val w = img.width
+            val h = img.height
+            val plano = img.planes[0]
+            val origem = plano.buffer
+            val dados = ByteArray(w * h * 4)
+            for (y in 0 until h) {
+                origem.position(y * plano.rowStride)
+                origem.get(dados, y * w * 4, w * 4)
+            }
+            var bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(dados))
+            if (frontal) {
+                bmp = girar(bmp, 0, true)
+                bmp.copyPixelsToBuffer(ByteBuffer.wrap(dados))
+            }
+            val saida = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 85, saida)
+            val q = Quadro(saida.toByteArray(), agora)
+            emitSignal("quadro", dados, w, h)
+
+            val c = captura
+            if (c == null) {
+                anel.addLast(q)
+                while (anel.isNotEmpty() && agora - anel.first().t > JANELA) anel.removeFirst()
+            } else if (!janelaFechada) {
+                c.add(q)
+                if (agora - clique >= JANELA) {
+                    janelaFechada = true
+                    talvezSalvar()
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("LiveShot", "analise", e)
+        } finally {
+            img.close()
+        }
+    }
+
+    @UsedByGodot
+    fun capturar(destino: String) {
+        camExec.execute {
+            val captor = fotografia
+            if (captura != null || anel.isEmpty() || captor == null) {
+                falhar("Espere a câmera ficar pronta")
+                return@execute
+            }
+            captura = anel.toMutableList()
+            anel.clear()
+            clique = SystemClock.elapsedRealtime()
+            foto = null
+            fotoRespondeu = false
+            janelaFechada = false
+            fotoFrontal = frontal
+            pasta = destino
+            captor.takePicture(camExec, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val buf = image.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    foto = bytes
+                    giroFoto = image.imageInfo.rotationDegrees
+                    image.close()
+                    fotoRespondeu = true
+                    talvezSalvar()
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    fotoRespondeu = true   // usa um quadro do vídeo como foto
+                    talvezSalvar()
+                }
+            })
+        }
+    }
+
+    private fun talvezSalvar() {
+        val c = captura ?: return
+        if (!fotoRespondeu || !janelaFechada) return
+        captura = null
+        val bytes = foto
+        val giro = giroFoto
+        val espelho = fotoFrontal
+        val destino = pasta
+        val instante = clique
+        foto = null
+        ioExec.execute {
+            try {
+                Thread.sleep(150)   // deixa o microfone alcançar o fim da janela
+                salvar(c, bytes, giro, espelho, destino, instante)
+            } catch (e: Throwable) {
+                Log.e("LiveShot", "salvar", e)
+                falhar("Não salvou: ${e.message}")
+            }
+        }
+    }
+
+    private fun girar(b: Bitmap, graus: Int, espelho: Boolean): Bitmap {
+        if (graus == 0 && !espelho) return b
+        val m = Matrix()
+        m.postRotate(graus.toFloat())
+        if (espelho) m.postScale(-1f, 1f)
+        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
+    }
+
+    private fun jpeg(b: Bitmap, qualidade: Int): ByteArray {
+        val s = ByteArrayOutputStream()
+        b.compress(Bitmap.CompressFormat.JPEG, qualidade, s)
+        return s.toByteArray()
+    }
+
+    private fun salvar(quadros: List<Quadro>, bytes: ByteArray?, giro: Int, espelho: Boolean,
+                       destino: String, instante: Long) {
+        val dir = File(destino)
+        dir.mkdirs()
+        quadros.forEachIndexed { i, q -> File(dir, "q%03d.jpg".format(i)).writeBytes(q.jpg) }
+
+        val grande: Bitmap = if (bytes != null) {
+            girar(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), giro, espelho)
+        } else {
+            val meio = quadros[quadros.size / 2].jpg
+            BitmapFactory.decodeByteArray(meio, 0, meio.size)
+        }
+        val altaJpg = jpeg(grande, 95)
+        val largura = minOf(1440, grande.width)
+        val menor = Bitmap.createScaledBitmap(grande, largura, grande.height * largura / grande.width, true)
+        File(dir, "foto.jpg").writeBytes(jpeg(menor, 93))
+
+        val inicio = quadros.first().t
+        val duracao = maxOf(100L, quadros.last().t - inicio)
+        val fps = (quadros.size - 1) * 1000.0 / duracao
+
+        val pcm = recortarSom(inicio, inicio + duracao)
+        if (pcm.isNotEmpty()) gravarWav(File(dir, "audio.wav"), pcm)
+
+        var aviso = "Live Photo salva!"
+        try {
+            val mp4 = File(dir, "video.mp4")
+            gerarMp4(mp4, quadros, pcm)
+            publicar(altaJpg, mp4.readBytes(), (instante - inicio) * 1000)
+            mp4.delete()
+        } catch (e: Throwable) {
+            Log.e("LiveShot", "motion photo", e)
+            aviso = "Salva no app. Motion Photo falhou: ${e.message}"
+        }
+        // info.json por último: marca a captura como completa
+        File(dir, "info.json").writeText("""{"fps": $fps, "n": ${quadros.size}}""")
+        emitSignal("salvo", aviso)
+    }
+
+    // ---------- som ----------
+    @SuppressLint("MissingPermission")
+    private fun iniciarSom() {
+        querSom = true
+        val act = activity ?: return
+        if (gravando || ContextCompat.checkSelfPermission(act, android.Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) return
+        val minimo = AudioRecord.getMinBufferSize(TAXA, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = AudioRecord(MediaRecorder.AudioSource.CAMCORDER, TAXA, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, maxOf(minimo, 16384))
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return }
+        gravando = true
+        threadSom = Thread {
+            val bloco = ByteArray(4096)
+            rec.startRecording()
+            while (gravando) {
+                val n = rec.read(bloco, 0, bloco.size)
+                if (n <= 0) continue
+                val agora = SystemClock.elapsedRealtime()
+                synchronized(sons) {
+                    sons.addLast(Som(bloco.copyOf(n), agora - n * 1000L / (TAXA * 2)))
+                    while (sons.isNotEmpty() && agora - sons.first().t > 6000) sons.removeFirst()
+                }
+            }
+            rec.stop()
+            rec.release()
+        }.also { it.start() }
+    }
+
+    private fun pararSom() {
+        gravando = false
+        threadSom?.join(500)
+        threadSom = null
+    }
+
+    override fun onMainPause() { pararSom() }
+    override fun onMainResume() { if (querSom) iniciarSom() }
+
+    private fun recortarSom(de: Long, ate: Long): ByteArray {
+        val s = ByteArrayOutputStream()
+        synchronized(sons) {
+            for (som in sons) if (som.t >= de - 50 && som.t < ate) s.write(som.pcm)
+        }
+        return s.toByteArray()
+    }
+
+    private fun gravarWav(arquivo: File, pcm: ByteArray) {
+        val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        h.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVEfmt ".toByteArray())
+        h.putInt(16).putShort(1).putShort(1).putInt(TAXA).putInt(TAXA * 2).putShort(2).putShort(16)
+        h.put("data".toByteArray()).putInt(pcm.size)
+        arquivo.writeBytes(h.array() + pcm)
+    }
+
+    // ---------- vídeo ----------
+    private fun codificar(formato: MediaFormat, total: Int,
+                          encher: (MediaCodec, Int, Int) -> Pair<Int, Long>): Faixa {
+        val codec = MediaCodec.createEncoderByType(formato.getString(MediaFormat.KEY_MIME)!!)
+        try {
+            codec.configure(formato, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            val info = MediaCodec.BufferInfo()
+            val lista = mutableListOf<Amostra>()
+            var saida: MediaFormat? = null
+            var i = 0
+            var fim = false
+            val limite = SystemClock.elapsedRealtime() + 20000
+            while (true) {
+                check(SystemClock.elapsedRealtime() < limite) { "codificador travou" }
+                if (!fim) {
+                    val e = codec.dequeueInputBuffer(5000)
+                    if (e >= 0) {
+                        if (i < total) {
+                            val (tam, pts) = encher(codec, e, i)
+                            codec.queueInputBuffer(e, 0, tam, pts, 0)
+                            i++
+                        } else {
+                            codec.queueInputBuffer(e, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            fim = true
+                        }
+                    }
+                }
+                val s = codec.dequeueOutputBuffer(info, 5000)
+                if (s == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) saida = codec.outputFormat
+                if (s < 0) continue
+                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                    val d = ByteArray(info.size)
+                    val b = codec.getOutputBuffer(s)!!
+                    b.position(info.offset)
+                    b.get(d)
+                    lista.add(Amostra(d, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME))
+                }
+                codec.releaseOutputBuffer(s, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            }
+            return Faixa(saida!!, lista)
+        } finally {
+            codec.release()
+        }
+    }
+
+    private fun video(quadros: List<Quadro>): Faixa {
+        val primeiro = BitmapFactory.decodeByteArray(quadros[0].jpg, 0, quadros[0].jpg.size)
+        val w = primeiro.width / 2 * 2
+        val h = primeiro.height / 2 * 2
+        val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+        f.setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, 15)
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        val pixels = IntArray(w * h)
+        return codificar(f, quadros.size) { codec, indice, i ->
+            val q = quadros[i]
+            val bmp = BitmapFactory.decodeByteArray(q.jpg, 0, q.jpg.size)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            val img = codec.getInputImage(indice)!!
+            val (py, pu, pv) = img.planes
+            for (y in 0 until h) for (x in 0 until w) {
+                val c = pixels[y * w + x]
+                val r = c shr 16 and 255
+                val g = c shr 8 and 255
+                val b = c and 255
+                py.buffer.put(y * py.rowStride + x * py.pixelStride,
+                    (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte())
+                if (y % 2 == 0 && x % 2 == 0) {
+                    pu.buffer.put(y / 2 * pu.rowStride + x / 2 * pu.pixelStride,
+                        (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte())
+                    pv.buffer.put(y / 2 * pv.rowStride + x / 2 * pv.pixelStride,
+                        (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte())
+                }
+            }
+            Pair(w * h * 3 / 2, (q.t - quadros[0].t) * 1000)
+        }
+    }
+
+    private fun audio(pcm: ByteArray): Faixa {
+        val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, TAXA, 1)
+        f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        f.setInteger(MediaFormat.KEY_BIT_RATE, 96000)
+        f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4096)
+        val bloco = 2048
+        return codificar(f, (pcm.size + bloco - 1) / bloco) { codec, indice, i ->
+            val de = i * bloco
+            val tam = minOf(bloco, pcm.size - de)
+            codec.getInputBuffer(indice)!!.apply { clear(); put(pcm, de, tam) }
+            Pair(tam, de / 2 * 1_000_000L / TAXA)
+        }
+    }
+
+    private fun gerarMp4(arquivo: File, quadros: List<Quadro>, pcm: ByteArray) {
+        val faixas = mutableListOf(video(quadros))
+        if (pcm.size > 4096) faixas.add(audio(pcm))
+        val mux = MediaMuxer(arquivo.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        try {
+            val ids = faixas.map { mux.addTrack(it.formato) }
+            mux.start()
+            faixas.forEachIndexed { n, faixa ->
+                for (a in faixa.amostras) {
+                    val info = MediaCodec.BufferInfo()
+                    info.set(0, a.dados.size, a.pts, a.flags)
+                    mux.writeSampleData(ids[n], ByteBuffer.wrap(a.dados), info)
+                }
+            }
+            mux.stop()
+        } finally {
+            mux.release()
+        }
+    }
+
+    // ---------- Motion Photo ----------
+    private fun publicar(jpg: ByteArray, mp4: ByteArray, instanteUs: Long) {
+        val act = activity ?: return
+        check(Build.VERSION.SDK_INT >= 29) { "precisa de Android 10 ou mais novo" }
+        val xmp = """<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1" GCamera:MotionPhotoPresentationTimestampUs="$instanteUs"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="${mp4.size}" Item:Padding="0"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"""
+        val corpo = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray() + xmp.toByteArray()
+        val tam = corpo.size + 2
+        val segmento = byteArrayOf(0xFF.toByte(), 0xE1.toByte(), (tam shr 8).toByte(), tam.toByte()) + corpo
+
+        // o XMP entra depois de SOI e APP0
+        var pos = 2
+        if (jpg[2] == 0xFF.toByte() && jpg[3] == 0xE0.toByte())
+            pos += 2 + ((jpg[4].toInt() and 255) shl 8 or (jpg[5].toInt() and 255))
+
+        val valores = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "LiveShot_${System.currentTimeMillis()}MP.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LiveShot")
+        }
+        val uri = act.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, valores)
+            ?: error("galeria recusou o arquivo")
+        act.contentResolver.openOutputStream(uri)!!.use {
+            it.write(jpg, 0, pos)
+            it.write(segmento)
+            it.write(jpg, pos, jpg.size - pos)
+            it.write(mp4)
+        }
+    }
+
+    private fun falhar(msg: String) {
+        emitSignal("erro", msg)
+    }
+}
