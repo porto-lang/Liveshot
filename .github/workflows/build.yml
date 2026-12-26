@@ -68,6 +68,11 @@ jobs:
           "$HOME/godot/godot" --headless --path . --install-android-build-template --export-debug Android build/LiveShot.apk
           test -f build/LiveShot.apk
 
+      - name: Conferir se o plugin entrou no APK
+        run: |
+          unzip -p build/LiveShot.apk 'classes*.dex' | grep -a -c 'com/felipe/liveshot/LiveShotCam'
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/aapt2" dump xmltree --file AndroidManifest.xml build/LiveShot.apk | grep 'org.godotengine.plugin.v2.LiveShotCam'
+
       - uses: actions/upload-artifact@v4
         with:
           name: LiveShot-APK
