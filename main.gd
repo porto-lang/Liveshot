@@ -152,6 +152,9 @@ func _montar_interface() -> void:
 	zooms.alignment = BoxContainer.ALIGNMENT_CENTER
 	zooms.add_theme_constant_override("separation", 16)
 	v.add_child(zooms)
+	var folga := Control.new()   # equilibra o rótulo da direita
+	folga.custom_minimum_size = Vector2(90, 0)
+	zooms.add_child(folga)
 	for z in [1.0, 2.0, 4.0]:
 		var chip := Ui.chip("%dx" % z, _zoom_para.bind(z))
 		zooms.add_child(chip)
