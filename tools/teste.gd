@@ -38,6 +38,13 @@ func _rodar() -> void:
 	app.status.text = ""
 	app._atualizar_botoes()
 	await _print_tela("camera")
+	app.disparo.disabled = false
+	app.disparo.progresso = 0.6
+	app.status.text = "● GRAVANDO"
+	await _print_tela("camera")
+	app._gravado()
+	app._liberar()
+	app._salvo("Live Photo salva!")
 	app._abrir_ajustes()
 	await _print_tela("ajustes")
 	app._fechar_ajustes()

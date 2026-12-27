@@ -24,6 +24,7 @@ var galeria = null
 var frontal := false
 var ocupado := false
 var pronta := false
+var anel: Tween
 var ticket := 0          # cancela a contagem do timer
 var zoom := 1.0
 var dedos := {}
@@ -186,6 +187,8 @@ func _iniciar() -> void:
 	cam = Engine.get_singleton("LiveShotCam")
 	cam.connect("quadro", _quadro)
 	cam.connect("salvo", _salvo)
+	cam.connect("gravado", _gravado)
+	cam.connect("livre", _liberar)
 	cam.connect("erro", _erro)
 	cam.setFlash(cfg["flash"])
 	cam.setSom(cfg["som"])
@@ -321,7 +324,14 @@ func _capturar() -> void:
 	if frontal and int(cfg["flash"]) == 2:
 		branco.visible = true   # flash de tela na selfie
 		await get_tree().create_timer(0.45).timeout
-	status.text = "● LIVE" if cfg["live"] else ""
+	if cfg["live"]:
+		status.text = "● GRAVANDO"
+		anel = create_tween()
+		anel.tween_property(disparo, "progresso", 1.0, 1.5 if cfg["longa"] else 0.75).from(0.01)
+	else:
+		status.text = ""
+		preview.modulate.a = 0.0   # piscada do obturador
+		create_tween().tween_property(preview, "modulate:a", 1.0, 0.25)
 	Input.vibrate_handheld(30)
 	var nome := "%d_%03d" % [int(Time.get_unix_time_from_system()), Time.get_ticks_msec() % 1000]
 	var janela := 1500 if cfg["longa"] else 750
@@ -330,17 +340,29 @@ func _capturar() -> void:
 		await get_tree().create_timer(0.8).timeout
 		branco.visible = false
 
+func _parar_anel() -> void:
+	if anel:
+		anel.kill()
+	disparo.progresso = 0.0
+
+# fim da gravação (o salvamento continua em segundo plano)
+func _gravado() -> void:
+	_parar_anel()
+	status.text = "✓ Capturado! Salvando..."
+	Input.vibrate_handheld(60)
+
 func _liberar() -> void:
 	ocupado = false
 	branco.visible = false
 	disparo.disabled = not pronta
 
 func _salvo(aviso: String) -> void:
-	_liberar()
 	_atualizar_miniatura()
-	_avisar(aviso)
+	if not ocupado:   # não apaga o aviso de uma nova gravação
+		_avisar(aviso)
 
 func _erro(aviso: String) -> void:
+	_parar_anel()
 	_liberar()
 	_avisar(aviso, 4.0)
 

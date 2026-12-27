@@ -80,6 +80,8 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     override fun getPluginSignals() = mutableSetOf(
         SignalInfo("quadro", ByteArray::class.java, Int::class.javaObjectType, Int::class.javaObjectType),
         SignalInfo("salvo", String::class.java),
+        SignalInfo("gravado"),
+        SignalInfo("livre"),
         SignalInfo("erro", String::class.java)
     )
 
@@ -168,6 +170,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
                 c.add(q)
                 if (agora - clique >= janela) {
                     janelaFechada = true
+                    emitSignal("gravado")   // acabou de gravar: pode se mexer
                     talvezSalvar()
                 }
             }
@@ -223,6 +226,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         val c = captura ?: return
         if (!fotoRespondeu || !janelaFechada) return
         captura = null
+        emitSignal("livre")     // já dá pra tirar a próxima
         val bytes = foto
         val giro = giroFoto
         val espelho = fotoFrontal

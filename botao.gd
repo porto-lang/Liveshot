@@ -4,6 +4,10 @@ extends Button
 var tipo := ""
 var valor := 0
 var ligado := false
+var progresso := 0.0:   # anel de gravação da live
+	set(v):
+		progresso = v
+		queue_redraw()
 var miniatura: Texture2D
 
 func _init(t := "", tam := 96) -> void:
@@ -37,6 +41,9 @@ func _draw() -> void:
 			draw_circle(c, 50 if not is_pressed() else 44, cor, true, -1.0, true)
 			if ligado:
 				draw_arc(c, 62, 0, TAU, 64, amarelo, 7, true)
+			if progresso > 0.0:
+				draw_circle(c, 44, Color(1, 0.23, 0.19), true, -1.0, true)
+				draw_arc(c, 62, -PI / 2, -PI / 2 + TAU * progresso, 64, Color(1, 0.23, 0.19), 10, true)
 		"miniatura":
 			var r := Rect2(c - Vector2(48, 48), Vector2(96, 96))
 			draw_rect(r, Color(0.15, 0.15, 0.17))
