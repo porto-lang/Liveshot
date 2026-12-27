@@ -7,6 +7,11 @@ import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.media.MediaActionSound
 import android.graphics.Matrix
 import android.media.*
 import android.os.Build
@@ -30,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
@@ -53,6 +59,11 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     @Volatile private var frontal = false
     @Volatile private var espelhar = false
     @Volatile private var janela = 1500L
+    @Volatile private var matriz: FloatArray? = null
+    @Volatile private var proporcao = 0
+    private var matrizClique: FloatArray? = null
+    private var proporcaoClique = 0
+    private val obturador by lazy { MediaActionSound() }
     private var modoFlash = ImageCapture.FLASH_MODE_OFF
     private var comLive = true
     private var naGaleria = true
@@ -82,6 +93,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         SignalInfo("salvo", String::class.java),
         SignalInfo("gravado"),
         SignalInfo("livre"),
+        SignalInfo("melhorada", String::class.java),
         SignalInfo("erro", String::class.java)
     )
 
@@ -191,6 +203,8 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
             }
             janela = meiaJanela.toLong()
             comLive = live
+            matrizClique = matriz
+            proporcaoClique = proporcao
             naGaleria = galeria
             val agora = SystemClock.elapsedRealtime()
             captura = if (live) anel.filter { agora - it.t <= janela }.toMutableList()
@@ -240,11 +254,13 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         val instante = clique
         val live = comLive
         val publica = naGaleria
+        val cores = matrizClique
+        val formato = proporcaoClique
         foto = null
         ioExec.execute {
             try {
                 Thread.sleep(150)   // deixa o microfone alcançar o fim da janela
-                salvar(c, bytes, giro, espelho, destino, instante, live, publica)
+                salvar(c, bytes, giro, espelho, destino, instante, live, publica, cores, formato)
             } catch (e: Throwable) {
                 Log.e("LiveShot", "salvar", e)
                 falhar("Não salvou: ${e.message}")
@@ -266,14 +282,33 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         return s.toByteArray()
     }
 
-    private fun salvar(quadros: List<Quadro>, bytes: ByteArray?, giro: Int, espelho: Boolean,
-                       destino: String, instante: Long, live: Boolean, publica: Boolean) {
+    // recorte da proporção + filtro, igual ao que aparece na prévia
+    private fun estilizar(b: Bitmap, cores: FloatArray?, formato: Int): Bitmap {
+        val alvo = when (formato) { 1 -> 1f; 2 -> 9f / 16f; else -> b.width.toFloat() / b.height }
+        val w = minOf(b.width, (b.height * alvo).toInt()) / 2 * 2
+        val h = minOf(b.height, (b.width / alvo).toInt()) / 2 * 2
+        val saida = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val tinta = Paint(Paint.FILTER_BITMAP_FLAG)
+        if (cores != null) tinta.colorFilter = ColorMatrixColorFilter(ColorMatrix(cores))
+        Canvas(saida).drawBitmap(b, -((b.width - w) / 2).toFloat(), -((b.height - h) / 2).toFloat(), tinta)
+        return saida
+    }
+
+    private fun salvar(originais: List<Quadro>, bytes: ByteArray?, giro: Int, espelho: Boolean,
+                       destino: String, instante: Long, live: Boolean, publica: Boolean,
+                       cores: FloatArray?, formato: Int) {
+        val neutro = cores == null && formato == 0
+        val quadros = if (neutro) originais else originais.map {
+            val j = it.jpg.get()
+            val b = estilizar(BitmapFactory.decodeByteArray(j, 0, j.size), cores, formato)
+            Quadro(CompletableFuture.completedFuture(jpeg(b, 85)), it.t)
+        }
         val dir = File(destino)
         dir.mkdirs()
         if (live) quadros.forEachIndexed { i, q -> File(dir, "q%03d.jpg".format(i)).writeBytes(q.jpg.get()) }
 
         val grande: Bitmap = if (bytes != null) {
-            girar(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), giro, espelho)
+            estilizar(girar(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), giro, espelho), cores, formato)
         } else {
             val meio = quadros.minByOrNull { Math.abs(it.t - instante) }!!.jpg.get()
             BitmapFactory.decodeByteArray(meio, 0, meio.size)
@@ -319,6 +354,104 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     }
 
     // ---------- controles ----------
+    @UsedByGodot
+    fun setEstilo(cores: FloatArray, formato: Int) {
+        val original = floatArrayOf(1f,0f,0f,0f,0f, 0f,1f,0f,0f,0f, 0f,0f,1f,0f,0f, 0f,0f,0f,1f,0f)
+        matriz = if (cores.contentEquals(original)) null else cores.copyOf()
+        proporcao = formato
+    }
+
+    // valor de -1 a 1 dentro da faixa que a câmera aceita
+    @UsedByGodot
+    fun setExposicao(valor: Float) {
+        activity?.runOnUiThread {
+            val c = camera ?: return@runOnUiThread
+            val estado = c.cameraInfo.exposureState
+            if (!estado.isExposureCompensationSupported) return@runOnUiThread
+            val faixa = estado.exposureCompensationRange
+            val indice = Math.round(if (valor >= 0) valor * faixa.upper else -valor * faixa.lower)
+            c.cameraControl.setExposureCompensationIndex(indice)
+        }
+    }
+
+    @UsedByGodot
+    fun tocarClique() {
+        obturador.play(MediaActionSound.SHUTTER_CLICK)
+    }
+
+    @UsedByGodot
+    fun apagarCopia(uri: String) {
+        ioExec.execute {
+            runCatching { activity?.contentResolver?.delete(Uri.parse(uri), null, null) }
+        }
+    }
+
+    // realce sem IA: níveis automáticos, saturação e nitidez; guarda a original
+    @UsedByGodot
+    fun melhorar(pasta: String) {
+        ioExec.execute {
+            try {
+                val dir = File(pasta)
+                val atual = File(dir, "foto.jpg")
+                val original = File(dir, "original.jpg")
+                if (original.exists()) {
+                    original.copyTo(atual, overwrite = true)
+                    original.delete()
+                    emitSignal("melhorada", "Original restaurada")
+                    return@execute
+                }
+                atual.copyTo(original, overwrite = true)
+                val bmp = BitmapFactory.decodeFile(atual.path)
+                val jpg = jpeg(realcar(bmp), 94)
+                atual.writeBytes(jpg)
+                runCatching { publicar(jpg, false) }
+                emitSignal("melhorada", "Melhorada ✦")
+            } catch (e: Throwable) {
+                Log.e("LiveShot", "melhorar", e)
+                emitSignal("melhorada", "Não deu pra melhorar")
+            }
+        }
+    }
+
+    private fun realcar(b: Bitmap): Bitmap {
+        val w = b.width
+        val h = b.height
+        val p = IntArray(w * h)
+        b.getPixels(p, 0, w, 0, 0, w, h)
+        val hist = IntArray(256)
+        for (c in p) hist[((c shr 16 and 255) * 77 + (c shr 8 and 255) * 150 + (c and 255) * 29) shr 8]++
+        fun corte(fracao: Double): Int {
+            var soma = 0
+            for (i in 0..255) { soma += hist[i]; if (soma >= p.size * fracao) return i }
+            return 255
+        }
+        // limites para não estourar fotos com pouco contraste
+        val preto = minOf(corte(0.005), 40)
+        val ganho = 255f / (maxOf(corte(0.995), 190) - preto)
+        for (i in p.indices) {
+            val c = p[i]
+            val r = ((c shr 16 and 255) - preto) * ganho
+            val g = ((c shr 8 and 255) - preto) * ganho
+            val az = ((c and 255) - preto) * ganho
+            val luz = 0.299f * r + 0.587f * g + 0.114f * az
+            fun ajustar(v: Float) = (luz + (v - luz) * 1.12f).toInt().coerceIn(0, 255)
+            p[i] = (0xFF shl 24) or (ajustar(r) shl 16) or (ajustar(g) shl 8) or ajustar(az)
+        }
+        val saida = p.copyOf()
+        for (y in 1 until h - 1) for (x in 1 until w - 1) {
+            val i = y * w + x
+            var cor = 0xFF shl 24
+            for (desl in intArrayOf(16, 8, 0)) {
+                val meio = p[i] shr desl and 255
+                val media = ((p[i - 1] shr desl and 255) + (p[i + 1] shr desl and 255) +
+                    (p[i - w] shr desl and 255) + (p[i + w] shr desl and 255)) / 4
+                cor = cor or ((meio + (meio - media) / 2).coerceIn(0, 255) shl desl)
+            }
+            saida[i] = cor
+        }
+        return Bitmap.createBitmap(saida, w, h, Bitmap.Config.ARGB_8888)
+    }
+
     @UsedByGodot
     fun setFlash(modo: Int) {
         modoFlash = when (modo) {

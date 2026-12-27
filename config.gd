@@ -1,7 +1,8 @@
 extends RefCounted
 
 const ARQUIVO := "user://config.cfg"
-const PADRAO := {"live": true, "alta": false, "som": true, "longa": true, "grade": false,
+const PADRAO := {"live": true, "proporcao": 0, "filtro": 0, "nivel": false, "clique": true,
+	"apagar_copia": false, "modo_play": 0, "alta": false, "som": true, "longa": true, "grade": false,
 	"galeria": true, "espelhar": true, "flash": 0, "timer": 0}
 
 static func carregar() -> Dictionary:

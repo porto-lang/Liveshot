@@ -33,7 +33,7 @@ func _rodar() -> void:
 	root.add_child(app)
 	await process_frame
 	app.textura = ImageTexture.create_from_image(_foto(Color(0.2, 0.3, 0.35)))
-	app.preview.texture = app.textura
+	app._recortar()
 	app.cfg["grade"] = true
 	app.status.text = ""
 	app._atualizar_botoes()
@@ -45,6 +45,14 @@ func _rodar() -> void:
 	app._gravado()
 	app._liberar()
 	app._salvo("Live Photo salva!")
+	app._mostrar_faixa(app.faixa_filtros)
+	app._escolher_filtro(6)
+	app._ciclar_proporcao()
+	await _print_tela("filtro")
+	app._ciclar_proporcao()
+	app._ciclar_proporcao()
+	app._escolher_filtro(0)
+	app._mostrar_faixa(app.faixa_filtros)
 	app._abrir_ajustes()
 	await _print_tela("ajustes")
 	app._fechar_ajustes()
@@ -55,6 +63,10 @@ func _rodar() -> void:
 	assert(app.galeria.tocando)
 	print("TOCOU ", app.galeria.quadros.size())
 	await create_timer(1.0).timeout
+	app.galeria._favoritar()
+	app.galeria._trocar_modo()
+	app.galeria._info()
+	app.galeria.aviso.hide()
 	app.galeria._mostrar_grade()
 	await _print_tela("grade")
 	app.galeria._abrir(1)

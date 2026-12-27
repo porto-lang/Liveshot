@@ -4,6 +4,14 @@ signal fechada
 
 const Store = preload("res://store.gd")
 const Botao = preload("res://botao.gd")
+const Ui = preload("res://ui.gd")
+const MODOS := ["Uma vez", "Loop", "Vai e volta"]
+
+var cfg: Dictionary = {}
+var b_fav: Button
+var b_modo: Button
+var aviso: AcceptDialog
+var so_favoritas := false
 
 var camera = null
 var itens: Array = []
@@ -47,6 +55,11 @@ func _ready() -> void:
 	confirma.cancel_button_text = "Cancelar"
 	confirma.confirmed.connect(_apagar)
 	add_child(confirma)
+	aviso = AcceptDialog.new()
+	aviso.title = "Detalhes"
+	add_child(aviso)
+	if camera and camera.has_signal("melhorada"):
+		camera.connect("melhorada", _melhorada)
 	itens = Store.listar()
 	if itens.is_empty():
 		_mostrar_grade()
@@ -90,9 +103,9 @@ func _montar_grade() -> void:
 	v.add_child(topo)
 	topo.add_child(_botao("voltar", func(): fechada.emit()))
 	topo.add_child(_rotulo("Galeria"))
-	var espaco := Control.new()
-	espaco.custom_minimum_size = Vector2(96, 96)
-	topo.add_child(espaco)
+	topo.add_child(Ui.chip("★", func():
+		so_favoritas = not so_favoritas
+		_mostrar_grade()))
 	var rolagem := ScrollContainer.new()
 	rolagem.size_flags_vertical = SIZE_EXPAND_FILL
 	rolagem.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -131,6 +144,16 @@ func _montar_visor() -> void:
 	_cheio(palco, area)
 	video = _imagem(palco)
 	foto = _imagem(palco)
+	var extras := HBoxContainer.new()
+	extras.alignment = BoxContainer.ALIGNMENT_CENTER
+	extras.add_theme_constant_override("separation", 14)
+	v.add_child(extras)
+	b_modo = Ui.chip(MODOS[cfg.get("modo_play", 0)], _trocar_modo)
+	extras.add_child(b_modo)
+	extras.add_child(Ui.chip("✦ Melhorar", _melhorar))
+	b_fav = Ui.chip("★ Favorita", _favoritar)
+	extras.add_child(b_fav)
+	extras.add_child(Ui.chip("Info", _info))
 	var base := HBoxContainer.new()
 	base.alignment = BoxContainer.ALIGNMENT_CENTER
 	base.add_theme_constant_override("separation", 220)
@@ -143,6 +166,9 @@ func _mostrar_grade() -> void:
 	for filho in grade.get_children():
 		filho.queue_free()
 	for i in itens.size():
+		var favorita := FileAccess.file_exists(itens[i] + "/fav")
+		if so_favoritas and not favorita:
+			continue
 		var b := TextureButton.new()
 		b.texture_normal = Store.textura(itens[i] + "/foto.jpg", 240)
 		b.ignore_texture_size = true
@@ -151,6 +177,11 @@ func _mostrar_grade() -> void:
 		b.clip_contents = true
 		b.mouse_filter = MOUSE_FILTER_PASS
 		b.pressed.connect(_abrir.bind(i))
+		if favorita:
+			var estrela := Ui.texto("★", 44)
+			estrela.position = Vector2(12, 4)
+			estrela.add_theme_color_override("font_color", Color(1, 0.82, 0.1))
+			b.add_child(estrela)
 		grade.add_child(b)
 	visor.visible = false
 	tela_grade.visible = true
@@ -166,6 +197,7 @@ func _abrir(i: int) -> void:
 	foto.texture = Store.textura(pasta + "/foto.jpg")
 	foto.modulate.a = 1.0
 	video.texture = null
+	Ui.marcar(b_fav, FileAccess.file_exists(pasta + "/fav"))
 	som.stream = null
 	var n := int(info["n"])
 	legenda.text = "%s   %d/%d" % ["◎ LIVE" if n > 0 else "FOTO", i + 1, itens.size()]
@@ -276,7 +308,19 @@ func _process(delta: float) -> void:
 		return
 	tempo += delta
 	var i := int(tempo * fps)
-	if i >= quadros.size():
+	var n := quadros.size()
+	match int(cfg.get("modo_play", 0)):
+		1:
+			if i >= n and som.stream and not som.playing:
+				som.play()
+			i %= n
+		2:
+			var ciclo := maxi(1, 2 * n - 2)
+			i %= ciclo
+			if i >= n:
+				i = ciclo - i
+			som.stop()   # o som não toca de trás para frente
+	if i >= n:
 		_parar()  # acabou o vídeo: a foto volta em fade
 	else:
 		tex_video.update(quadros[i])
@@ -285,7 +329,47 @@ func _compartilhar() -> void:
 	if camera:
 		camera.compartilhar(ProjectSettings.globalize_path(itens[indice]))
 
+func _trocar_modo() -> void:
+	cfg["modo_play"] = (int(cfg.get("modo_play", 0)) + 1) % 3
+	b_modo.text = MODOS[cfg["modo_play"]]
+	preload("res://config.gd").salvar(cfg)
+
+func _favoritar() -> void:
+	var marca: String = itens[indice] + "/fav"
+	if FileAccess.file_exists(marca):
+		DirAccess.remove_absolute(marca)
+	else:
+		FileAccess.open(marca, FileAccess.WRITE).store_string("1")
+	Ui.marcar(b_fav, FileAccess.file_exists(marca))
+
+func _melhorar() -> void:
+	if camera:
+		legenda.text = "Melhorando..."
+		camera.melhorar(ProjectSettings.globalize_path(itens[indice]))
+
+func _melhorada(texto: String) -> void:
+	_abrir(indice)
+	legenda.text = texto
+
+func _info() -> void:
+	var pasta: String = itens[indice]
+	var dados: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(pasta + "/info.json"))
+	var segundos := int(pasta.get_file().get_slice("_", 0))
+	var fuso: int = Time.get_time_zone_from_system()["bias"] * 60
+	var bytes := 0
+	for arquivo in DirAccess.get_files_at(pasta):
+		var f := FileAccess.open(pasta + "/" + arquivo, FileAccess.READ)
+		bytes += f.get_length()
+	var t := foto.texture.get_size()
+	aviso.dialog_text = "Data: %s\nFoto: %d × %d\nQuadros: %d (%.0f fps)\nTamanho: %.1f MB" % [
+		Time.get_datetime_string_from_unix_time(segundos + fuso, true), t.x, t.y,
+		dados["n"], dados["fps"], bytes / 1048576.0]
+	aviso.popup_centered()
+
 func _apagar() -> void:
+	var uri: String = itens[indice] + "/uri.txt"
+	if camera and cfg.get("apagar_copia", false) and FileAccess.file_exists(uri):
+		camera.apagarCopia(FileAccess.get_file_as_string(uri))
 	Store.apagar(itens[indice])
 	itens = Store.listar()
 	if itens.is_empty():

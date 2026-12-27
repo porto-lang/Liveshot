@@ -4,6 +4,9 @@ const Store = preload("res://store.gd")
 const Galeria = preload("res://gallery.gd")
 const Config = preload("res://config.gd")
 const Botao = preload("res://botao.gd")
+const Filtros = preload("res://filtros.gd")
+const Ui = preload("res://ui.gd")
+const PROPORCOES := ["3:4", "1:1", "9:16"]
 
 var cam = null
 var cfg: Dictionary
@@ -17,7 +20,14 @@ var zoom_label: Label
 var disparo: Button
 var b_flash: Button
 var b_timer: Button
-var b_live: Button
+var b_prop: Button
+var b_filtro: Button
+var b_modos: Array = []
+var b_zooms: Array = []
+var faixa_filtros: ScrollContainer
+var faixa_expo: HBoxContainer
+var recorte: AtlasTexture
+var inclinacao := 0.0
 var b_mini: Button
 var painel: Control
 var galeria = null
@@ -67,7 +77,7 @@ func _montar_interface() -> void:
 
 	var topo := HBoxContainer.new()
 	topo.alignment = BoxContainer.ALIGNMENT_CENTER
-	topo.add_theme_constant_override("separation", 56)
+	topo.add_theme_constant_override("separation", 30)
 	v.add_child(topo)
 	b_flash = Botao.new("flash")
 	b_flash.pressed.connect(_ciclar_flash)
@@ -75,10 +85,12 @@ func _montar_interface() -> void:
 	b_timer = Botao.new("timer")
 	b_timer.pressed.connect(_ciclar_timer)
 	topo.add_child(b_timer)
-	b_live = Botao.new("live")
-	b_live.custom_minimum_size = Vector2(150, 96)
-	b_live.pressed.connect(_alternar_live)
-	topo.add_child(b_live)
+	b_prop = Ui.chip("3:4", _ciclar_proporcao)
+	topo.add_child(b_prop)
+	b_filtro = Ui.chip("Filtros", func(): _mostrar_faixa(faixa_filtros))
+	topo.add_child(b_filtro)
+	var b_expo := Ui.chip("±EV", func(): _mostrar_faixa(faixa_expo))
+	topo.add_child(b_expo)
 	var b_ajustes := Botao.new("ajustes")
 	b_ajustes.pressed.connect(_abrir_ajustes)
 	topo.add_child(b_ajustes)
@@ -91,6 +103,7 @@ func _montar_interface() -> void:
 	preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	preview.mouse_filter = MOUSE_FILTER_IGNORE
+	preview.material = Filtros.material(0)
 	_cheio(preview, area)
 	guia = Control.new()
 	guia.mouse_filter = MOUSE_FILTER_IGNORE
@@ -105,9 +118,56 @@ func _montar_interface() -> void:
 	status.vertical_alignment = VERTICAL_ALIGNMENT_TOP
 	status.text = "Abrindo câmera..."
 
-	zoom_label = _rotulo(30)
-	zoom_label.custom_minimum_size = Vector2(0, 50)
-	v.add_child(zoom_label)
+	faixa_filtros = ScrollContainer.new()
+	faixa_filtros.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	faixa_filtros.custom_minimum_size = Vector2(0, 76)
+	faixa_filtros.visible = false
+	var linha := HBoxContainer.new()
+	linha.add_theme_constant_override("separation", 12)
+	faixa_filtros.add_child(linha)
+	for i in Filtros.NOMES.size():
+		var chip := Ui.chip(Filtros.NOMES[i], _escolher_filtro.bind(i))
+		chip.mouse_filter = MOUSE_FILTER_PASS
+		linha.add_child(chip)
+	v.add_child(faixa_filtros)
+
+	faixa_expo = HBoxContainer.new()
+	faixa_expo.custom_minimum_size = Vector2(0, 76)
+	faixa_expo.visible = false
+	var slider := HSlider.new()
+	slider.min_value = -1.0
+	slider.max_value = 1.0
+	slider.step = 0.05
+	slider.size_flags_horizontal = SIZE_EXPAND_FILL
+	slider.size_flags_vertical = SIZE_SHRINK_CENTER
+	slider.value_changed.connect(func(x: float):
+		if cam:
+			cam.setExposicao(x))
+	faixa_expo.add_child(Ui.texto("−", 40))
+	faixa_expo.add_child(slider)
+	faixa_expo.add_child(Ui.texto("+", 40))
+	v.add_child(faixa_expo)
+
+	var zooms := HBoxContainer.new()
+	zooms.alignment = BoxContainer.ALIGNMENT_CENTER
+	zooms.add_theme_constant_override("separation", 16)
+	v.add_child(zooms)
+	for z in [1.0, 2.0, 4.0]:
+		var chip := Ui.chip("%dx" % z, _zoom_para.bind(z))
+		zooms.add_child(chip)
+		b_zooms.append(chip)
+	zoom_label = _rotulo(28)
+	zoom_label.custom_minimum_size = Vector2(90, 0)
+	zooms.add_child(zoom_label)
+
+	var modos := HBoxContainer.new()
+	modos.alignment = BoxContainer.ALIGNMENT_CENTER
+	modos.add_theme_constant_override("separation", 30)
+	v.add_child(modos)
+	for i in 2:
+		var chip := Ui.chip(["FOTO", "LIVE"][i], _modo.bind(i == 1))
+		modos.add_child(chip)
+		b_modos.append(chip)
 
 	var base := HBoxContainer.new()
 	base.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -134,10 +194,69 @@ func _montar_interface() -> void:
 func _atualizar_botoes() -> void:
 	b_flash.valor = cfg["flash"]
 	b_timer.valor = cfg["timer"]
-	b_live.ligado = cfg["live"]
 	disparo.ligado = cfg["live"]
-	for b in [b_flash, b_timer, b_live, disparo]:
+	for b in [b_flash, b_timer, disparo]:
 		b.atualizar()
+	b_prop.text = PROPORCOES[cfg["proporcao"]]
+	Ui.marcar(b_filtro, int(cfg["filtro"]) != 0)
+	var chips := faixa_filtros.get_child(0).get_children()
+	for i in chips.size():
+		Ui.marcar(chips[i], i == int(cfg["filtro"]))
+	Ui.marcar(b_modos[0], not cfg["live"])
+	Ui.marcar(b_modos[1], cfg["live"])
+	Filtros.aplicar(preview.material, cfg["filtro"])
+	_recortar()
+	guia.queue_redraw()
+
+func _recortar() -> void:
+	if textura == null:
+		return
+	var t := textura.get_size()
+	var alvo: float = [t.x / t.y, 1.0, 9.0 / 16.0][cfg["proporcao"]]
+	var tam := Vector2(minf(t.x, t.y * alvo), minf(t.y, t.x / alvo)).floor()
+	if recorte == null:
+		recorte = AtlasTexture.new()
+	recorte.atlas = textura
+	recorte.region = Rect2(((t - tam) / 2.0).floor(), tam)
+	preview.texture = recorte
+
+func _estilo() -> void:
+	if cam:
+		cam.setEstilo(Filtros.matriz(cfg["filtro"]), cfg["proporcao"])
+
+func _mostrar_faixa(faixa: Control) -> void:
+	var abrir := not faixa.visible
+	faixa_filtros.visible = false
+	faixa_expo.visible = false
+	faixa.visible = abrir
+
+func _escolher_filtro(i: int) -> void:
+	_mudar("filtro", i)
+
+func _ciclar_proporcao() -> void:
+	if not ocupado:
+		_mudar("proporcao", (int(cfg["proporcao"]) + 1) % 3)
+
+func _modo(live: bool) -> void:
+	if not ocupado:
+		_mudar("live", live)
+
+func _zoom_para(z: float) -> void:
+	if cam:
+		zoom = clampf(z, 1.0, cam.getZoomMax())
+		cam.setZoom(zoom)
+		zoom_label.text = "%.1fx" % zoom
+
+func _process(_delta: float) -> void:
+	if not cfg.get("nivel", false) or galeria or painel:
+		return
+	var a := Input.get_accelerometer()
+	if a.length() < 1.0:
+		return
+	var ang := atan2(a.x, -a.y)
+	if absf(ang) > PI / 2.0:
+		ang -= PI * signf(ang)
+	inclinacao = lerpf(inclinacao, ang, 0.2)
 	guia.queue_redraw()
 
 func _mudar(chave: String, valor) -> void:
@@ -150,6 +269,8 @@ func _mudar(chave: String, valor) -> void:
 		cam.setFlash(valor)
 	elif chave == "som":
 		cam.setSom(valor)
+	elif chave == "filtro" or chave == "proporcao":
+		_estilo()
 	elif chave == "espelhar" and frontal:
 		_abrir_camera()
 
@@ -168,10 +289,6 @@ func _ciclar_timer() -> void:
 	var proximo: int = {0: 3, 3: 10, 10: 0}.get(int(cfg["timer"]), 0)
 	_mudar("timer", proximo)
 	_avisar("Timer desligado" if proximo == 0 else "Timer de %d s" % proximo)
-
-func _alternar_live() -> void:
-	_mudar("live", not cfg["live"])
-	_avisar("Live ligada" if cfg["live"] else "Só foto")
 
 # ---------- câmera ----------
 func _iniciar() -> void:
@@ -192,6 +309,7 @@ func _iniciar() -> void:
 	cam.connect("erro", _erro)
 	cam.setFlash(cfg["flash"])
 	cam.setSom(cfg["som"])
+	_estilo()
 	_abrir_camera()
 
 func _pedir(nome: String) -> void:
@@ -211,7 +329,7 @@ func _quadro(dados: PackedByteArray, w: int, h: int) -> void:
 	var img := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, dados)
 	if textura == null or textura.get_width() != w or textura.get_height() != h:
 		textura = ImageTexture.create_from_image(img)
-		preview.texture = textura
+		_recortar()
 		guia.queue_redraw()
 	else:
 		textura.update(img)
@@ -224,21 +342,26 @@ func _quadro(dados: PackedByteArray, w: int, h: int) -> void:
 # retângulo onde a imagem aparece dentro da área
 func _retangulo() -> Rect2:
 	var area := guia.size
-	if textura == null:
+	if preview.texture == null:
 		return Rect2(Vector2.ZERO, area)
-	var t := textura.get_size()
+	var t := preview.texture.get_size()
 	var tam := t * minf(area.x / t.x, area.y / t.y)
 	return Rect2((area - tam) / 2.0, tam)
 
 func _desenhar_guia() -> void:
-	if not cfg.get("grade", false):
-		return
 	var r := _retangulo()
-	for i in [1, 2]:
-		var x: float = r.position.x + r.size.x * i / 3.0
-		var y: float = r.position.y + r.size.y * i / 3.0
-		guia.draw_line(Vector2(x, r.position.y), Vector2(x, r.end.y), Color(1, 1, 1, 0.45), 2)
-		guia.draw_line(Vector2(r.position.x, y), Vector2(r.end.x, y), Color(1, 1, 1, 0.45), 2)
+	if cfg.get("grade", false):
+		for i in [1, 2]:
+			var x: float = r.position.x + r.size.x * i / 3.0
+			var y: float = r.position.y + r.size.y * i / 3.0
+			guia.draw_line(Vector2(x, r.position.y), Vector2(x, r.end.y), Color(1, 1, 1, 0.45), 2)
+			guia.draw_line(Vector2(r.position.x, y), Vector2(r.end.x, y), Color(1, 1, 1, 0.45), 2)
+	if cfg.get("nivel", false):
+		var c := r.get_center()
+		var reto := absf(inclinacao) < 0.02
+		var cor := Color(1, 0.82, 0.1) if reto else Color(1, 1, 1, 0.8)
+		var d := Vector2.from_angle(inclinacao) * 110
+		guia.draw_line(c - d, c + d, cor, 4, true)
 
 # toque foca, pinça dá zoom
 func _input(ev: InputEvent) -> void:
@@ -277,6 +400,8 @@ func _focar(pos: Vector2) -> void:
 	if not r.has_point(local):
 		return
 	var u := (local - r.position) / r.size
+	if recorte:
+		u = (recorte.region.position + u * recorte.region.size) / textura.get_size()
 	cam.focar(u.x, u.y)
 	var marca := Panel.new()
 	var estilo := StyleBoxFlat.new()
@@ -330,6 +455,8 @@ func _capturar() -> void:
 		anel.tween_property(disparo, "progresso", 1.0, 1.5 if cfg["longa"] else 0.75).from(0.01)
 	else:
 		status.text = ""
+		if cfg["clique"]:
+			cam.tocarClique()
 		preview.modulate.a = 0.0   # piscada do obturador
 		create_tween().tween_property(preview, "modulate:a", 1.0, 0.25)
 	Input.vibrate_handheld(30)
@@ -386,6 +513,7 @@ func _abrir_galeria() -> void:
 	dedos.clear()
 	galeria = Galeria.new()
 	galeria.camera = cam
+	galeria.cfg = cfg
 	galeria.fechada.connect(_fechar_galeria)
 	add_child(galeria)
 
@@ -416,12 +544,27 @@ func _abrir_ajustes() -> void:
 	var titulo := _rotulo(40)
 	titulo.text = "Ajustes"
 	topo.add_child(titulo)
-	_opcao(v, "som", "Som na Live Photo")
-	_opcao(v, "longa", "Live de 3 s (desligado: 1,5 s)")
-	_opcao(v, "alta", "Foto em alta (pode travar a live)")
-	_opcao(v, "grade", "Grade de enquadramento")
-	_opcao(v, "galeria", "Salvar na galeria do celular")
-	_opcao(v, "espelhar", "Espelhar selfie")
+	var rolagem := ScrollContainer.new()
+	rolagem.size_flags_vertical = SIZE_EXPAND_FILL
+	rolagem.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	v.add_child(rolagem)
+	var lista := VBoxContainer.new()
+	lista.size_flags_horizontal = SIZE_EXPAND_FILL
+	lista.add_theme_constant_override("separation", 10)
+	rolagem.add_child(lista)
+	lista.add_child(Ui.titulo("LIVE PHOTO"))
+	_opcao(lista, "som", "Gravar som")
+	_opcao(lista, "longa", "Live de 3 s (desligado: 1,5 s)")
+	lista.add_child(Ui.titulo("CÂMERA"))
+	_opcao(lista, "alta", "Foto em alta (pode travar a live)")
+	_opcao(lista, "espelhar", "Espelhar selfie")
+	_opcao(lista, "grade", "Grade de enquadramento")
+	_opcao(lista, "nivel", "Nível")
+	_opcao(lista, "clique", "Som do obturador no modo foto")
+	lista.add_child(Ui.titulo("ARQUIVOS"))
+	_opcao(lista, "galeria", "Salvar na galeria do celular")
+	_opcao(lista, "apagar_copia", "Apagar também da galeria do celular")
+	lista.add_child(Ui.titulo("LiveShot 4.0 • funciona offline"))
 
 func _opcao(pai: Control, chave: String, texto: String) -> void:
 	var c := CheckButton.new()
