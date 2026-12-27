@@ -57,6 +57,15 @@ jobs:
           export/android/java_sdk_path = "$JAVA_HOME"
           CFG
 
+      - name: Testar a interface
+        run: |
+          sudo apt-get install -y -qq xvfb > /dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq xvfb > /dev/null)
+          "$HOME/godot/godot" --headless --path . --import
+          timeout 120 xvfb-run -a -s "-screen 0 720x1600x24" "$HOME/godot/godot" --path . \
+            --rendering-driver opengl3 --audio-driver Dummy --resolution 720x1600 -s res://tools/teste.gd 2>&1 | tee teste.log
+          grep -q "TESTE OK 2" teste.log
+          ! grep -E "SCRIPT ERROR|Parse Error" teste.log
+
       - name: Exportar APK
         env:
           GODOT_ANDROID_KEYSTORE_DEBUG_PATH: /home/runner/debug.keystore

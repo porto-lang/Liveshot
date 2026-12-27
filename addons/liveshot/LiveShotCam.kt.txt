@@ -2,6 +2,8 @@ package com.felipe.liveshot
 
 import android.annotation.SuppressLint
 import android.content.ContentValues
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -29,8 +31,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
-private const val JANELA = 1500L
 private const val TAXA = 44100
 
 private class Quadro(val jpg: ByteArray, val t: Long)
@@ -43,7 +45,13 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     private val ioExec = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
     private var fotografia: ImageCapture? = null
+    private var camera: Camera? = null
     @Volatile private var frontal = false
+    @Volatile private var espelhar = false
+    @Volatile private var janela = 1500L
+    private var modoFlash = ImageCapture.FLASH_MODE_OFF
+    private var comLive = true
+    private var naGaleria = true
 
     // usados somente na camExec
     private val anel = ArrayDeque<Quadro>()
@@ -61,6 +69,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     @Volatile private var gravando = false
     private var threadSom: Thread? = null
     private var querSom = false
+    private var somLigado = true
 
     override fun getPluginName() = "LiveShotCam"
 
@@ -71,7 +80,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     )
 
     @UsedByGodot
-    fun abrir(usarFrontal: Boolean) {
+    fun abrir(usarFrontal: Boolean, usarEspelho: Boolean) {
         val act = activity ?: return
         act.runOnUiThread {
             val futuro = ProcessCameraProvider.getInstance(act)
@@ -80,6 +89,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
                     val p = futuro.get()
                     provider = p
                     frontal = usarFrontal
+                    espelhar = usarEspelho
                     ligar(p)
                     iniciarSom()
                 } catch (e: Exception) {
@@ -109,11 +119,12 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
             .setResolutionSelector(seletor(3264, 2448))
             .setTargetRotation(Surface.ROTATION_0)
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setFlashMode(modoFlash)
             .build()
         p.unbindAll()
         camExec.execute { anel.clear() }
         val qual = if (frontal) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        p.bindToLifecycle(dono, qual, analise, captor)
+        camera = p.bindToLifecycle(dono, qual, analise, captor)
         fotografia = captor
     }
 
@@ -133,7 +144,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
             }
             var bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(ByteBuffer.wrap(dados))
-            if (frontal) {
+            if (espelhar) {
                 bmp = girar(bmp, 0, true)
                 bmp.copyPixelsToBuffer(ByteBuffer.wrap(dados))
             }
@@ -145,10 +156,10 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
             val c = captura
             if (c == null) {
                 anel.addLast(q)
-                while (anel.isNotEmpty() && agora - anel.first().t > JANELA) anel.removeFirst()
+                while (anel.isNotEmpty() && agora - anel.first().t > janela) anel.removeFirst()
             } else if (!janelaFechada) {
                 c.add(q)
-                if (agora - clique >= JANELA) {
+                if (agora - clique >= janela) {
                     janelaFechada = true
                     talvezSalvar()
                 }
@@ -161,20 +172,25 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     }
 
     @UsedByGodot
-    fun capturar(destino: String) {
+    fun capturar(destino: String, live: Boolean, meiaJanela: Int, galeria: Boolean) {
         camExec.execute {
             val captor = fotografia
             if (captura != null || anel.isEmpty() || captor == null) {
                 falhar("Espere a câmera ficar pronta")
                 return@execute
             }
-            captura = anel.toMutableList()
+            janela = meiaJanela.toLong()
+            comLive = live
+            naGaleria = galeria
+            val agora = SystemClock.elapsedRealtime()
+            captura = if (live) anel.filter { agora - it.t <= janela }.toMutableList()
+                      else mutableListOf(anel.last())
             anel.clear()
             clique = SystemClock.elapsedRealtime()
             foto = null
             fotoRespondeu = false
-            janelaFechada = false
-            fotoFrontal = frontal
+            janelaFechada = !live
+            fotoFrontal = espelhar
             pasta = destino
             captor.takePicture(camExec, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
@@ -205,11 +221,13 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         val espelho = fotoFrontal
         val destino = pasta
         val instante = clique
+        val live = comLive
+        val publica = naGaleria
         foto = null
         ioExec.execute {
             try {
                 Thread.sleep(150)   // deixa o microfone alcançar o fim da janela
-                salvar(c, bytes, giro, espelho, destino, instante)
+                salvar(c, bytes, giro, espelho, destino, instante, live, publica)
             } catch (e: Throwable) {
                 Log.e("LiveShot", "salvar", e)
                 falhar("Não salvou: ${e.message}")
@@ -232,10 +250,10 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     }
 
     private fun salvar(quadros: List<Quadro>, bytes: ByteArray?, giro: Int, espelho: Boolean,
-                       destino: String, instante: Long) {
+                       destino: String, instante: Long, live: Boolean, publica: Boolean) {
         val dir = File(destino)
         dir.mkdirs()
-        quadros.forEachIndexed { i, q -> File(dir, "q%03d.jpg".format(i)).writeBytes(q.jpg) }
+        if (live) quadros.forEachIndexed { i, q -> File(dir, "q%03d.jpg".format(i)).writeBytes(q.jpg) }
 
         val grande: Bitmap = if (bytes != null) {
             girar(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), giro, espelho)
@@ -248,32 +266,120 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         val menor = Bitmap.createScaledBitmap(grande, largura, grande.height * largura / grande.width, true)
         File(dir, "foto.jpg").writeBytes(jpeg(menor, 93))
 
-        val inicio = quadros.first().t
-        val duracao = maxOf(100L, quadros.last().t - inicio)
-        val fps = (quadros.size - 1) * 1000.0 / duracao
-
-        val pcm = recortarSom(inicio, inicio + duracao)
-        if (pcm.isNotEmpty()) gravarWav(File(dir, "audio.wav"), pcm)
-
-        var aviso = "Live Photo salva!"
-        try {
-            val mp4 = File(dir, "video.mp4")
-            gerarMp4(mp4, quadros, pcm)
-            publicar(altaJpg, mp4.readBytes(), (instante - inicio) * 1000)
-            mp4.delete()
-        } catch (e: Throwable) {
-            Log.e("LiveShot", "motion photo", e)
-            aviso = "Salva no app. Motion Photo falhou: ${e.message}"
+        var fps = 0.0
+        var aviso = if (live) "Live Photo salva!" else "Foto salva!"
+        val completa = File(dir, "completa.jpg")   // usada para compartilhar
+        completa.writeBytes(altaJpg)
+        if (live) {
+            val inicio = quadros.first().t
+            val duracao = maxOf(100L, quadros.last().t - inicio)
+            fps = (quadros.size - 1) * 1000.0 / duracao
+            val pcm = if (somLigado) recortarSom(inicio, inicio + duracao) else ByteArray(0)
+            if (pcm.isNotEmpty()) gravarWav(File(dir, "audio.wav"), pcm)
+            try {
+                val mp4 = File(dir, "video.mp4")
+                gerarMp4(mp4, quadros, pcm)
+                completa.writeBytes(motionPhoto(altaJpg, mp4.readBytes(), (instante - inicio) * 1000))
+                mp4.delete()
+            } catch (e: Throwable) {
+                Log.e("LiveShot", "motion photo", e)
+                aviso = "Salva no app. Motion Photo falhou: ${e.message}"
+            }
+        }
+        if (publica) {
+            try {
+                File(dir, "uri.txt").writeText(publicar(completa.readBytes(), live).toString())
+            } catch (e: Throwable) {
+                Log.e("LiveShot", "galeria", e)
+                aviso = "Salva no app, mas não na galeria: ${e.message}"
+            }
         }
         // info.json por último: marca a captura como completa
-        File(dir, "info.json").writeText("""{"fps": $fps, "n": ${quadros.size}}""")
+        File(dir, "info.json").writeText("""{"fps": $fps, "n": ${if (live) quadros.size else 0}}""")
         emitSignal("salvo", aviso)
+    }
+
+    // ---------- controles ----------
+    @UsedByGodot
+    fun setFlash(modo: Int) {
+        modoFlash = when (modo) {
+            1 -> ImageCapture.FLASH_MODE_AUTO
+            2 -> ImageCapture.FLASH_MODE_ON
+            else -> ImageCapture.FLASH_MODE_OFF
+        }
+        activity?.runOnUiThread { fotografia?.flashMode = modoFlash }
+    }
+
+    @UsedByGodot
+    fun setSom(ligado: Boolean) {
+        somLigado = ligado
+        activity?.runOnUiThread {
+            if (ligado) { if (querSom) iniciarSom() } else pararSom()
+        }
+    }
+
+    @UsedByGodot
+    fun getZoomMax(): Float = camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
+
+    @UsedByGodot
+    fun setZoom(z: Float) {
+        activity?.runOnUiThread { camera?.cameraControl?.setZoomRatio(z) }
+    }
+
+    // x e y de 0 a 1 na imagem em pé; converte para as coordenadas do sensor
+    @UsedByGodot
+    fun focar(x: Float, y: Float) {
+        activity?.runOnUiThread {
+            val c = camera ?: return@runOnUiThread
+            val u = if (espelhar) 1f - x else x
+            val (sx, sy) = when (c.cameraInfo.sensorRotationDegrees) {
+                90 -> Pair(y, 1f - u)
+                270 -> Pair(1f - y, u)
+                180 -> Pair(1f - u, 1f - y)
+                else -> Pair(u, y)
+            }
+            val ponto = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(sx, sy)
+            c.cameraControl.startFocusAndMetering(
+                FocusMeteringAction.Builder(ponto).setAutoCancelDuration(3, TimeUnit.SECONDS).build())
+        }
+    }
+
+    @UsedByGodot
+    fun compartilhar(pasta: String) {
+        ioExec.execute {
+            try {
+                val act = activity ?: return@execute
+                val dir = File(pasta)
+                val guardada = File(dir, "uri.txt")
+                var uri: Uri? = if (guardada.exists()) Uri.parse(guardada.readText()) else null
+                // se a cópia foi apagada da galeria, publica de novo
+                if (uri != null && runCatching { act.contentResolver.openInputStream(uri!!)!!.close() }.isFailure)
+                    uri = null
+                if (uri == null) {
+                    val completa = File(dir, "completa.jpg")
+                    val arquivo = if (completa.exists()) completa else File(dir, "foto.jpg")
+                    val live = File(dir, "q000.jpg").exists() && completa.exists()
+                    uri = publicar(arquivo.readBytes(), live)
+                    guardada.writeText(uri.toString())
+                }
+                val envio = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/jpeg"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                act.runOnUiThread { act.startActivity(Intent.createChooser(envio, "Compartilhar")) }
+            } catch (e: Throwable) {
+                Log.e("LiveShot", "compartilhar", e)
+                falhar("Não deu pra compartilhar: ${e.message}")
+            }
+        }
     }
 
     // ---------- som ----------
     @SuppressLint("MissingPermission")
     private fun iniciarSom() {
         querSom = true
+        if (!somLigado) return
         val act = activity ?: return
         if (gravando || ContextCompat.checkSelfPermission(act, android.Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED) return
@@ -440,9 +546,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     }
 
     // ---------- Motion Photo ----------
-    private fun publicar(jpg: ByteArray, mp4: ByteArray, instanteUs: Long) {
-        val act = activity ?: return
-        check(Build.VERSION.SDK_INT >= 29) { "precisa de Android 10 ou mais novo" }
+    private fun motionPhoto(jpg: ByteArray, mp4: ByteArray, instanteUs: Long): ByteArray {
         val xmp = """<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1" GCamera:MotionPhotoPresentationTimestampUs="$instanteUs"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="${mp4.size}" Item:Padding="0"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"""
         val corpo = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray() + xmp.toByteArray()
         val tam = corpo.size + 2
@@ -453,19 +557,27 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         if (jpg[2] == 0xFF.toByte() && jpg[3] == 0xE0.toByte())
             pos += 2 + ((jpg[4].toInt() and 255) shl 8 or (jpg[5].toInt() and 255))
 
+        val s = ByteArrayOutputStream()
+        s.write(jpg, 0, pos)
+        s.write(segmento)
+        s.write(jpg, pos, jpg.size - pos)
+        s.write(mp4)
+        return s.toByteArray()
+    }
+
+    private fun publicar(dados: ByteArray, live: Boolean): Uri {
+        val act = activity ?: error("app fechando")
+        check(Build.VERSION.SDK_INT >= 29) { "precisa de Android 10 ou mais novo" }
         val valores = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "LiveShot_${System.currentTimeMillis()}MP.jpg")
+            val sufixo = if (live) "MP" else ""
+            put(MediaStore.Images.Media.DISPLAY_NAME, "LiveShot_${System.currentTimeMillis()}$sufixo.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LiveShot")
         }
         val uri = act.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, valores)
             ?: error("galeria recusou o arquivo")
-        act.contentResolver.openOutputStream(uri)!!.use {
-            it.write(jpg, 0, pos)
-            it.write(segmento)
-            it.write(jpg, pos, jpg.size - pos)
-            it.write(mp4)
-        }
+        act.contentResolver.openOutputStream(uri)!!.use { it.write(dados) }
+        return uri
     }
 
     private fun falhar(msg: String) {

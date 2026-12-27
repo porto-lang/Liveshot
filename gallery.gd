@@ -3,61 +3,93 @@ extends Control
 signal fechada
 
 const Store = preload("res://store.gd")
+const Botao = preload("res://botao.gd")
 
+var camera = null
+var itens: Array = []
+var indice := 0
 var grade: GridContainer
-var lista_tela: Control
+var tela_grade: Control
 var visor: Control
+var area: Control
+var palco: Control
 var video: TextureRect
 var foto: TextureRect
-var vazio: Label
+var legenda: Label
+var confirma: ConfirmationDialog
 var quadros: Array = []
 var fps := 12.0
 var tempo := 0.0
 var tocando := false
-var pasta_aberta := ""
 var fade: Tween
 var som: AudioStreamPlayer
+var dedo_em := Vector2.ZERO
+var apertado := false
+var deslizando := false
+var toque_id := 0
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	var fundo := ColorRect.new()
 	fundo.color = Color.BLACK
-	add_child(fundo)
-	fundo.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_cheio(fundo, self)
 	som = AudioStreamPlayer.new()
 	add_child(som)
-	_montar_lista()
 	_montar_visor()
-	_atualizar()
+	_montar_grade()
+	confirma = ConfirmationDialog.new()
+	confirma.title = "Apagar"
+	confirma.dialog_text = "Apagar esta foto do LiveShot?"
+	confirma.ok_button_text = "Apagar"
+	confirma.cancel_button_text = "Cancelar"
+	confirma.confirmed.connect(_apagar)
+	add_child(confirma)
+	itens = Store.listar()
+	if itens.is_empty():
+		_mostrar_grade()
+	else:
+		_abrir(0)
 
-func _botao(texto: String, acao: Callable) -> Button:
-	var b := Button.new()
-	b.text = texto
-	b.custom_minimum_size = Vector2(0, 100)
-	b.add_theme_font_size_override("font_size", 34)
-	b.size_flags_horizontal = SIZE_EXPAND_FILL
+func _cheio(c: Control, pai: Control) -> Control:
+	pai.add_child(c)
+	c.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	return c
+
+func _coluna(pai: Control) -> VBoxContainer:
+	var v := VBoxContainer.new()
+	_cheio(v, pai)
+	v.offset_top = 56
+	v.offset_bottom = -30
+	return v
+
+func _rotulo(texto: String) -> Label:
+	var l := Label.new()
+	l.text = texto
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	l.size_flags_horizontal = SIZE_EXPAND_FILL
+	l.add_theme_font_size_override("font_size", 30)
+	return l
+
+func _botao(tipo: String, acao: Callable) -> Button:
+	var b := Botao.new(tipo)
 	b.pressed.connect(acao)
 	return b
 
-func _caixa(pai: Control) -> VBoxContainer:
-	var v := VBoxContainer.new()
-	pai.add_child(v)
-	v.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	v.offset_top = 70
-	v.offset_bottom = -40
-	return v
-
-func _montar_lista() -> void:
-	lista_tela = Control.new()
-	add_child(lista_tela)
-	lista_tela.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	var v := _caixa(lista_tela)
-	v.add_child(_botao("Voltar à câmera", func(): fechada.emit()))
-	vazio = Label.new()
-	vazio.text = "Nenhuma Live Photo ainda"
-	vazio.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	vazio.add_theme_font_size_override("font_size", 30)
-	v.add_child(vazio)
+func _montar_grade() -> void:
+	tela_grade = Control.new()
+	_cheio(tela_grade, self)
+	var fundo := ColorRect.new()
+	fundo.color = Color.BLACK
+	_cheio(fundo, tela_grade)
+	var v := _coluna(tela_grade)
+	var topo := HBoxContainer.new()
+	v.add_child(topo)
+	topo.add_child(_botao("voltar", func(): fechada.emit()))
+	topo.add_child(_rotulo("Galeria"))
+	var espaco := Control.new()
+	espaco.custom_minimum_size = Vector2(96, 96)
+	topo.add_child(espaco)
 	var rolagem := ScrollContainer.new()
 	rolagem.size_flags_vertical = SIZE_EXPAND_FILL
 	rolagem.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -66,79 +98,118 @@ func _montar_lista() -> void:
 	grade.columns = 3
 	grade.size_flags_horizontal = SIZE_EXPAND_FILL
 	rolagem.add_child(grade)
+	tela_grade.visible = false
 
 func _imagem(pai: Control) -> TextureRect:
 	var t := TextureRect.new()
 	t.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	t.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	t.mouse_filter = MOUSE_FILTER_IGNORE
-	pai.add_child(t)
-	t.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_cheio(t, pai)
 	return t
 
 func _montar_visor() -> void:
 	visor = Control.new()
-	visor.visible = false
-	add_child(visor)
-	visor.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	var v := _caixa(visor)
+	_cheio(visor, self)
+	var v := _coluna(visor)
 	var topo := HBoxContainer.new()
 	v.add_child(topo)
-	topo.add_child(_botao("Voltar", _fechar_visor))
-	topo.add_child(_botao("Apagar", _apagar))
-	var area := Control.new()
+	topo.add_child(_botao("voltar", func(): fechada.emit()))
+	legenda = _rotulo("")
+	topo.add_child(legenda)
+	topo.add_child(_botao("grade", _mostrar_grade))
+	area = Control.new()
 	area.size_flags_vertical = SIZE_EXPAND_FILL
+	area.clip_contents = true
+	area.gui_input.connect(_gesto)
 	v.add_child(area)
-	video = _imagem(area)
-	foto = _imagem(area)
-	var toque := Button.new()
-	toque.flat = true
-	toque.focus_mode = FOCUS_NONE
-	for estado in ["normal", "hover", "pressed", "focus"]:
-		toque.add_theme_stylebox_override(estado, StyleBoxEmpty.new())
-	area.add_child(toque)
-	toque.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	toque.button_down.connect(_tocar)
-	toque.button_up.connect(_parar)
-	var dica := Label.new()
-	dica.text = "◎ LIVE  •  segure a foto"
-	dica.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	dica.add_theme_font_size_override("font_size", 30)
-	v.add_child(dica)
+	palco = Control.new()
+	palco.mouse_filter = MOUSE_FILTER_IGNORE
+	_cheio(palco, area)
+	video = _imagem(palco)
+	foto = _imagem(palco)
+	var base := HBoxContainer.new()
+	base.alignment = BoxContainer.ALIGNMENT_CENTER
+	base.add_theme_constant_override("separation", 220)
+	v.add_child(base)
+	base.add_child(_botao("enviar", _compartilhar))
+	base.add_child(_botao("apagar", func(): confirma.popup_centered()))
 
-func _atualizar() -> void:
+func _mostrar_grade() -> void:
+	_silenciar()
 	for filho in grade.get_children():
 		filho.queue_free()
-	var itens := Store.listar()
-	vazio.visible = itens.is_empty()
-	for pasta in itens:
+	for i in itens.size():
 		var b := TextureButton.new()
-		b.texture_normal = Store.textura(pasta + "/foto.jpg", 240)
+		b.texture_normal = Store.textura(itens[i] + "/foto.jpg", 240)
 		b.ignore_texture_size = true
 		b.stretch_mode = TextureButton.STRETCH_KEEP_ASPECT_COVERED
-		b.custom_minimum_size = Vector2(232, 300)
+		b.custom_minimum_size = Vector2(236, 236)
 		b.clip_contents = true
 		b.mouse_filter = MOUSE_FILTER_PASS
-		b.pressed.connect(_abrir.bind(pasta))
+		b.pressed.connect(_abrir.bind(i))
 		grade.add_child(b)
+	visor.visible = false
+	tela_grade.visible = true
 
-func _abrir(pasta: String) -> void:
-	pasta_aberta = pasta
+func _abrir(i: int) -> void:
+	_silenciar()
+	indice = i
+	var pasta: String = itens[i]
 	var info: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(pasta + "/info.json"))
-	fps = float(info["fps"])
+	fps = maxf(1.0, float(info["fps"]))
 	quadros.clear()
-	for i in int(info["n"]):
-		quadros.append(Store.textura(pasta + "/q%03d.jpg" % i))
 	foto.texture = Store.textura(pasta + "/foto.jpg")
 	foto.modulate.a = 1.0
 	video.texture = null
 	som.stream = null
-	if FileAccess.file_exists(pasta + "/audio.wav"):
-		som.stream = AudioStreamWAV.load_from_file(pasta + "/audio.wav")
-	lista_tela.visible = false
+	var n := int(info["n"])
+	legenda.text = "%s   %d/%d" % ["◎ LIVE" if n > 0 else "FOTO", i + 1, itens.size()]
+	palco.position.x = 0
+	tela_grade.visible = false
 	visor.visible = true
 
+func _carregar_video() -> void:
+	if not quadros.is_empty():
+		return
+	var pasta: String = itens[indice]
+	var info: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(pasta + "/info.json"))
+	for i in int(info["n"]):
+		quadros.append(Store.textura(pasta + "/q%03d.jpg" % i))
+	if FileAccess.file_exists(pasta + "/audio.wav"):
+		som.stream = AudioStreamWAV.load_from_file(pasta + "/audio.wav")
+
+# deslizar troca de foto, segurar toca a live
+func _gesto(ev: InputEvent) -> void:
+	if ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_LEFT:
+		if ev.pressed:
+			apertado = true
+			deslizando = false
+			dedo_em = ev.global_position
+			toque_id += 1
+			var meu := toque_id
+			await get_tree().create_timer(0.18).timeout
+			if apertado and not deslizando and meu == toque_id:
+				_tocar()
+		else:
+			apertado = false
+			var dx: float = ev.global_position.x - dedo_em.x
+			if deslizando:
+				if absf(dx) > 120 and indice - int(signf(dx)) >= 0 and indice - int(signf(dx)) < itens.size():
+					_abrir(indice - int(signf(dx)))
+				else:
+					create_tween().tween_property(palco, "position:x", 0.0, 0.15)
+			else:
+				_parar()
+	elif ev is InputEventMouseMotion and apertado and not tocando:
+		var dx: float = ev.global_position.x - dedo_em.x
+		if absf(dx) > 30:
+			deslizando = true
+		if deslizando:
+			palco.position.x = dx
+
 func _tocar() -> void:
+	_carregar_video()
 	if quadros.is_empty():
 		return
 	tempo = 0.0
@@ -156,6 +227,14 @@ func _parar() -> void:
 	som.stop()
 	_fade_foto(1.0, 0.45)
 
+func _silenciar() -> void:
+	apertado = false
+	tocando = false
+	if som:
+		som.stop()
+	if fade:
+		fade.kill()
+
 func _fade_foto(alfa: float, duracao: float) -> void:
 	if fade:
 		fade.kill()
@@ -172,20 +251,21 @@ func _process(delta: float) -> void:
 	else:
 		video.texture = quadros[i]
 
-func _fechar_visor() -> void:
-	som.stop()
-	tocando = false
-	quadros.clear()
-	visor.visible = false
-	lista_tela.visible = true
+func _compartilhar() -> void:
+	if camera:
+		camera.compartilhar(ProjectSettings.globalize_path(itens[indice]))
 
 func _apagar() -> void:
-	Store.apagar(pasta_aberta)
-	_fechar_visor()
-	_atualizar()
+	Store.apagar(itens[indice])
+	itens = Store.listar()
+	if itens.is_empty():
+		_mostrar_grade()
+	else:
+		_abrir(mini(indice, itens.size() - 1))
 
 func voltar() -> void:
-	if visor.visible:
-		_fechar_visor()
+	if tela_grade.visible and not itens.is_empty():
+		_abrir(indice if indice < itens.size() else 0)
 	else:
+		_silenciar()
 		fechada.emit()
