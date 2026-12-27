@@ -31,11 +31,13 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 
 private const val TAXA = 44100
 
-private class Quadro(val jpg: ByteArray, val t: Long)
+private class Quadro(val jpg: Future<ByteArray>, val t: Long)
 private class Som(val pcm: ByteArray, val t: Long)
 private class Amostra(val dados: ByteArray, val pts: Long, val flags: Int)
 private class Faixa(val formato: MediaFormat, val amostras: List<Amostra>)
@@ -43,6 +45,8 @@ private class Faixa(val formato: MediaFormat, val amostras: List<Amostra>)
 class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     private val camExec = Executors.newSingleThreadExecutor()
     private val ioExec = Executors.newSingleThreadExecutor()
+    private val jpegExec = Executors.newFixedThreadPool(2)   // comprime sem atrasar a câmera
+    private val pendentes = AtomicInteger()
     private var provider: ProcessCameraProvider? = null
     private var fotografia: ImageCapture? = null
     private var camera: Camera? = null
@@ -131,7 +135,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     private fun analisar(img: ImageProxy) {
         try {
             val agora = SystemClock.elapsedRealtime()
-            if (agora - ultimo < 62) return   // ~15 quadros por segundo
+            if (agora - ultimo < 28) return   // até ~30 quadros por segundo
             ultimo = agora
             val w = img.width
             val h = img.height
@@ -148,10 +152,13 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
                 bmp = girar(bmp, 0, true)
                 bmp.copyPixelsToBuffer(ByteBuffer.wrap(dados))
             }
-            val saida = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 85, saida)
-            val q = Quadro(saida.toByteArray(), agora)
             emitSignal("quadro", dados, w, h)
+            if (pendentes.get() > 6) return   // aparelho não está dando conta
+            pendentes.incrementAndGet()
+            val pronto = bmp
+            val q = Quadro(jpegExec.submit<ByteArray> {
+                try { jpeg(pronto, 82) } finally { pendentes.decrementAndGet() }
+            }, agora)
 
             val c = captura
             if (c == null) {
@@ -253,12 +260,12 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
                        destino: String, instante: Long, live: Boolean, publica: Boolean) {
         val dir = File(destino)
         dir.mkdirs()
-        if (live) quadros.forEachIndexed { i, q -> File(dir, "q%03d.jpg".format(i)).writeBytes(q.jpg) }
+        if (live) quadros.forEachIndexed { i, q -> File(dir, "q%03d.jpg".format(i)).writeBytes(q.jpg.get()) }
 
         val grande: Bitmap = if (bytes != null) {
             girar(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), giro, espelho)
         } else {
-            val meio = quadros[quadros.size / 2].jpg
+            val meio = quadros[quadros.size / 2].jpg.get()
             BitmapFactory.decodeByteArray(meio, 0, meio.size)
         }
         val altaJpg = jpeg(grande, 95)
@@ -268,12 +275,14 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
 
         var fps = 0.0
         var aviso = if (live) "Live Photo salva!" else "Foto salva!"
+        var taxa = ""
         val completa = File(dir, "completa.jpg")   // usada para compartilhar
         completa.writeBytes(altaJpg)
         if (live) {
             val inicio = quadros.first().t
             val duracao = maxOf(100L, quadros.last().t - inicio)
             fps = (quadros.size - 1) * 1000.0 / duracao
+            taxa = " (${Math.round(fps)} fps)"
             val pcm = if (somLigado) recortarSom(inicio, inicio + duracao) else ByteArray(0)
             if (pcm.isNotEmpty()) gravarWav(File(dir, "audio.wav"), pcm)
             try {
@@ -296,7 +305,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         }
         // info.json por último: marca a captura como completa
         File(dir, "info.json").writeText("""{"fps": $fps, "n": ${if (live) quadros.size else 0}}""")
-        emitSignal("salvo", aviso)
+        emitSignal("salvo", aviso + taxa)
     }
 
     // ---------- controles ----------
@@ -442,7 +451,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
             var saida: MediaFormat? = null
             var i = 0
             var fim = false
-            val limite = SystemClock.elapsedRealtime() + 20000
+            val limite = SystemClock.elapsedRealtime() + 60000
             while (true) {
                 check(SystemClock.elapsedRealtime() < limite) { "codificador travou" }
                 if (!fim) {
@@ -478,18 +487,18 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     }
 
     private fun video(quadros: List<Quadro>): Faixa {
-        val primeiro = BitmapFactory.decodeByteArray(quadros[0].jpg, 0, quadros[0].jpg.size)
+        val primeiro = quadros[0].jpg.get().let { BitmapFactory.decodeByteArray(it, 0, it.size) }
         val w = primeiro.width / 2 * 2
         val h = primeiro.height / 2 * 2
         val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-        f.setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
-        f.setInteger(MediaFormat.KEY_FRAME_RATE, 15)
+        f.setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000)
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         val pixels = IntArray(w * h)
         return codificar(f, quadros.size) { codec, indice, i ->
             val q = quadros[i]
-            val bmp = BitmapFactory.decodeByteArray(q.jpg, 0, q.jpg.size)
+            val bmp = q.jpg.get().let { BitmapFactory.decodeByteArray(it, 0, it.size) }
             bmp.getPixels(pixels, 0, w, 0, 0, w, h)
             val img = codec.getInputImage(indice)!!
             val (py, pu, pv) = img.planes

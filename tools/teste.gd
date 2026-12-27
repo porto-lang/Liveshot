@@ -43,7 +43,10 @@ func _rodar() -> void:
 	app._fechar_ajustes()
 	app._abrir_galeria()
 	await _print_tela("visor")
-	app.galeria._tocar()
+	app.galeria.apertado = true
+	await app.galeria._tocar()
+	assert(app.galeria.tocando)
+	print("TOCOU ", app.galeria.quadros.size())
 	await create_timer(1.0).timeout
 	app.galeria._mostrar_grade()
 	await _print_tela("grade")

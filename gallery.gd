@@ -27,6 +27,9 @@ var dedo_em := Vector2.ZERO
 var apertado := false
 var deslizando := false
 var toque_id := 0
+var carga: Thread
+var cancelar := false
+var tex_video: ImageTexture
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
@@ -154,6 +157,7 @@ func _mostrar_grade() -> void:
 
 func _abrir(i: int) -> void:
 	_silenciar()
+	_esperar_carga()
 	indice = i
 	var pasta: String = itens[i]
 	var info: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(pasta + "/info.json"))
@@ -166,18 +170,37 @@ func _abrir(i: int) -> void:
 	var n := int(info["n"])
 	legenda.text = "%s   %d/%d" % ["◎ LIVE" if n > 0 else "FOTO", i + 1, itens.size()]
 	palco.position.x = 0
+	if FileAccess.file_exists(pasta + "/audio.wav"):
+		som.stream = AudioStreamWAV.load_from_file(pasta + "/audio.wav")
+	if n > 0:
+		carga = Thread.new()
+		carga.start(_ler_quadros.bind(pasta, n))
 	tela_grade.visible = false
 	visor.visible = true
 
-func _carregar_video() -> void:
-	if not quadros.is_empty():
-		return
-	var pasta: String = itens[indice]
-	var info: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(pasta + "/info.json"))
-	for i in int(info["n"]):
-		quadros.append(Store.textura(pasta + "/q%03d.jpg" % i))
-	if FileAccess.file_exists(pasta + "/audio.wav"):
-		som.stream = AudioStreamWAV.load_from_file(pasta + "/audio.wav")
+# os quadros são lidos em segundo plano assim que a foto abre
+func _ler_quadros(pasta: String, n: int) -> Array:
+	var lidos: Array = []
+	for i in n:
+		if cancelar:
+			break
+		lidos.append(Image.load_from_file(pasta + "/q%03d.jpg" % i))
+	return lidos
+
+func _esperar_carga() -> void:
+	if carga:
+		cancelar = true
+		carga.wait_to_finish()
+		carga = null
+	cancelar = false
+
+func _receber_quadros() -> void:
+	if carga and not carga.is_alive():
+		quadros = carga.wait_to_finish()
+		carga = null
+
+func _exit_tree() -> void:
+	_esperar_carga()
 
 # deslizar troca de foto, segurar toca a live
 func _gesto(ev: InputEvent) -> void:
@@ -209,12 +232,19 @@ func _gesto(ev: InputEvent) -> void:
 			palco.position.x = dx
 
 func _tocar() -> void:
-	_carregar_video()
+	# se ainda está carregando, espera enquanto o dedo estiver na tela
+	var meu := toque_id
+	while carga and carga.is_alive():
+		await get_tree().process_frame
+		if meu != toque_id or not apertado:
+			return
+	_receber_quadros()
 	if quadros.is_empty():
 		return
+	tex_video = ImageTexture.create_from_image(quadros[0])
+	video.texture = tex_video
 	tempo = 0.0
 	tocando = true
-	video.texture = quadros[0]
 	if som.stream:
 		som.play()
 	Input.vibrate_handheld(20)
@@ -249,7 +279,7 @@ func _process(delta: float) -> void:
 	if i >= quadros.size():
 		_parar()  # acabou o vídeo: a foto volta em fade
 	else:
-		video.texture = quadros[i]
+		tex_video.update(quadros[i])
 
 func _compartilhar() -> void:
 	if camera:
