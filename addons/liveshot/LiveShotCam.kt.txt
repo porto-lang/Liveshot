@@ -182,7 +182,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
     }
 
     @UsedByGodot
-    fun capturar(destino: String, live: Boolean, meiaJanela: Int, galeria: Boolean) {
+    fun capturar(destino: String, live: Boolean, meiaJanela: Int, galeria: Boolean, alta: Boolean) {
         camExec.execute {
             val captor = fotografia
             if (captura != null || anel.isEmpty() || captor == null) {
@@ -202,6 +202,12 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
             janelaFechada = !live
             fotoFrontal = espelhar
             pasta = destino
+            // a foto em alta pausa a câmera em aparelhos simples; sem ela,
+            // a foto é o quadro do instante do toque e a gravação não para
+            if (live && !alta && modoFlash == ImageCapture.FLASH_MODE_OFF) {
+                fotoRespondeu = true
+                return@execute
+            }
             captor.takePicture(camExec, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     val buf = image.planes[0].buffer
@@ -269,7 +275,7 @@ class LiveShotCam(godot: Godot) : GodotPlugin(godot) {
         val grande: Bitmap = if (bytes != null) {
             girar(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), giro, espelho)
         } else {
-            val meio = quadros[quadros.size / 2].jpg.get()
+            val meio = quadros.minByOrNull { Math.abs(it.t - instante) }!!.jpg.get()
             BitmapFactory.decodeByteArray(meio, 0, meio.size)
         }
         val altaJpg = jpeg(grande, 95)

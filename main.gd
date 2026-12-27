@@ -335,7 +335,7 @@ func _capturar() -> void:
 	Input.vibrate_handheld(30)
 	var nome := "%d_%03d" % [int(Time.get_unix_time_from_system()), Time.get_ticks_msec() % 1000]
 	var janela := 1500 if cfg["longa"] else 750
-	cam.capturar(ProjectSettings.globalize_path(Store.RAIZ + "/" + nome), cfg["live"], janela, cfg["galeria"])
+	cam.capturar(ProjectSettings.globalize_path(Store.RAIZ + "/" + nome), cfg["live"], janela, cfg["galeria"], cfg["alta"])
 	if branco.visible:
 		await get_tree().create_timer(0.8).timeout
 		branco.visible = false
@@ -418,6 +418,7 @@ func _abrir_ajustes() -> void:
 	topo.add_child(titulo)
 	_opcao(v, "som", "Som na Live Photo")
 	_opcao(v, "longa", "Live de 3 s (desligado: 1,5 s)")
+	_opcao(v, "alta", "Foto em alta (pode travar a live)")
 	_opcao(v, "grade", "Grade de enquadramento")
 	_opcao(v, "galeria", "Salvar na galeria do celular")
 	_opcao(v, "espelhar", "Espelhar selfie")
