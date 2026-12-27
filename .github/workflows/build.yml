@@ -11,6 +11,8 @@ env:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # para publicar o APK em Releases
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -86,3 +88,12 @@ jobs:
         with:
           name: LiveShot-APK
           path: build/LiveShot.apk
+
+      - name: Publicar o APK em Releases
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v4.0.$GITHUB_RUN_NUMBER"
+          gh release create "$TAG" build/LiveShot.apk --target "$GITHUB_SHA" --latest \
+            --title "LiveShot $TAG" --notes "APK de teste para Android. Baixe o arquivo LiveShot.apk abaixo."
